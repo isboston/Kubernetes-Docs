@@ -1,0 +1,88 @@
+name: Verify NodePort
+on:
+  push:
+    branches: [verify/31]
+permissions:
+  contents: read
+jobs:
+  nodeport:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+        with:
+          version: v3.22.1
+      - shell: bash
+        run: |
+          set -eu
+          helm lint .
+          helm lint . --set service.type=NodePort,service.nodePort=30888
+          mkdir /tmp/base
+          git archive fa384d07741990c0b4653d6c7534f9299285e7d9 | tar -x -C /tmp/base
+          render() { helm template test "$@" --show-only templates/services/documentserver.yaml; }
+          for opts in '' 'service.type=NodePort' 'service.type=ClusterIP,service.nodePort=30888' 'service.type=LoadBalancer,service.nodePort=30888'; do
+            render /tmp/base ${opts:+--set "$opts"} >/tmp/old
+            render . ${opts:+--set "$opts"} >/tmp/new
+            diff -u /tmp/old /tmp/new
+          done
+          render /tmp/base --set service.type=NodePort,service.nodePort=30888 >/tmp/before
+          if grep 'nodePort:' /tmp/before; then exit 1; fi
+          render . --set service.type=NodePort,service.nodePort=30888 >/tmp/fixed
+          grep 'nodePort: 30888' /tmp/fixed
+          kind create cluster --wait 90s
+          svc=$(kubectl apply -f /tmp/fixed -o name)
+          kubectl get "$svc"
+          test "$(kubectl get "$svc" -o jsonpath='{.spec.ports[0].nodePort}')" = 30888
+          test "$(kubectl get "$svc" -o jsonpath='{.spec.ports[0].port}')" = 8888
+          kubectl delete "$svc"
+          render . --set service.type=NodePort | kubectl apply -f -
+          kubectl get "$svc"
+          test "$(kubectl get "$svc" -o jsonpath='{.spec.ports[0].nodePort}')" -gt 0
+  chart-unit-tests:
+    name: "chart unit tests and entrypoint contract"
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout chart
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15.2'
+
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: 'v3.22.1'
+
+      # redis-py of the tests image (ghcr.io/euro-office/cluster-utils) is not known
+      # from this repository: 6.4.0 is the newest 6.x that test_ds_tls.py passes with.
+      - name: Install test dependencies
+        run: python3 -m pip install pyyaml redis==6.4.0
+
+      - name: Rendering and connectivity-hook unit tests
+        run: |
+          python3 -I sources/scripts/test_redis_rendering.py
+          python3 -I sources/scripts/test_ds_tls.py
+
+      # Pinned DocumentServer commit (main on 2026-11-26, contains
+      # build/scripts/redis-topology.sh): the PR check must not change when
+      # DocumentServer main changes. The weekly entrypoint-drift workflow checks
+      # main; move this pin forward when that run shows a needed change.
+      - name: Checkout DocumentServer entrypoint scripts
+        uses: actions/checkout@v7
+        with:
+          repository: Euro-Office/DocumentServer
+          ref: 825f931d59a0c309cffd17b4fa572bda4bff3317
+          sparse-checkout: build/scripts
+          path: ds
+          persist-credentials: false
+
+      - name: Entrypoint contract
+        run: python3 -I tests/entrypoint_contract.py --ds-scripts ds/build/scripts
+
